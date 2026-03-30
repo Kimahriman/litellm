@@ -16,6 +16,8 @@ from litellm.types.llms.openai import (
     ContentPartDoneEvent,
     ContentPartDonePartOutputText,
     ContentPartDonePartReasoningText,
+    CustomToolCallInputDeltaEvent,
+    CustomToolCallInputDoneEvent,
     FunctionCallArgumentsDeltaEvent,
     FunctionCallArgumentsDoneEvent,
     OutputItemAddedEvent,
@@ -192,14 +194,29 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 if isinstance(tc, dict)
                 else getattr(tc, "function", None)
             )
+            custom = (
+                tc.get("custom")
+                if isinstance(tc, dict)
+                else getattr(tc, "custom", None)
+            )
+            tool_type = "custom" if custom is not None else "function"
             fn_name = ""
             fn_args_delta = ""
-            if isinstance(fn, dict):
-                fn_name = str(fn.get("name") or "")
-                fn_args_delta = str(fn.get("arguments") or "")
+            custom_input_delta = ""
+            if tool_type == "custom":
+                if isinstance(custom, dict):
+                    fn_name = str(custom.get("name") or "")
+                    custom_input_delta = str(custom.get("input") or "")
+                else:
+                    fn_name = str(getattr(custom, "name", "") or "")
+                    custom_input_delta = str(getattr(custom, "input", "") or "")
             else:
-                fn_name = str(getattr(fn, "name", "") or "")
-                fn_args_delta = str(getattr(fn, "arguments", "") or "")
+                if isinstance(fn, dict):
+                    fn_name = str(fn.get("name") or "")
+                    fn_args_delta = str(fn.get("arguments") or "")
+                else:
+                    fn_name = str(getattr(fn, "name", "") or "")
+                    fn_args_delta = str(getattr(fn, "arguments", "") or "")
 
             output_index = self._get_or_assign_tool_output_index(call_id)
 
@@ -211,17 +228,42 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     output_index=output_index,
                     item=BaseLiteLLMOpenAIResponseObject(
                         **{
-                            "type": "function_call",
+                            "type": (
+                                "custom_tool_call"
+                                if tool_type == "custom"
+                                else "function_call"
+                            ),
                             "id": call_id,
                             "call_id": call_id,
                             "name": fn_name,
-                            "arguments": "",
+                            (
+                                "input"
+                                if tool_type == "custom"
+                                else "arguments"
+                            ): "",
                             "status": "in_progress",
                         }
                     ),
                 )
                 event.__dict__["sequence_number"] = self._sequence_number
                 self._pending_tool_events.append(event)
+
+            if tool_type == "custom":
+                if custom_input_delta:
+                    self._tool_args_by_call_id[call_id] += custom_input_delta
+                    chunk_size = 10
+                    for i in range(0, len(custom_input_delta), chunk_size):
+                        delta_chunk = custom_input_delta[i : i + chunk_size]
+                        self._sequence_number += 1
+                        delta_event = CustomToolCallInputDeltaEvent(
+                            type=ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA,
+                            item_id=call_id,
+                            output_index=output_index,
+                            delta=delta_chunk,
+                        )
+                        delta_event.__dict__["sequence_number"] = self._sequence_number
+                        self._pending_tool_events.append(delta_event)
+                continue
 
             if fn_args_delta:
                 self._tool_args_by_call_id[call_id] += fn_args_delta
@@ -277,14 +319,29 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 if isinstance(tc, dict)
                 else getattr(tc, "function", None)
             )
+            custom = (
+                tc.get("custom")
+                if isinstance(tc, dict)
+                else getattr(tc, "custom", None)
+            )
+            tool_type = "custom" if custom is not None else "function"
             fn_name = ""
             fn_args = ""
-            if isinstance(fn, dict):
-                fn_name = str(fn.get("name") or "")
-                fn_args = str(fn.get("arguments") or "")
+            custom_input = ""
+            if tool_type == "custom":
+                if isinstance(custom, dict):
+                    fn_name = str(custom.get("name") or "")
+                    custom_input = str(custom.get("input") or "")
+                else:
+                    fn_name = str(getattr(custom, "name", "") or "")
+                    custom_input = str(getattr(custom, "input", "") or "")
             else:
-                fn_name = str(getattr(fn, "name", "") or "")
-                fn_args = str(getattr(fn, "arguments", "") or "")
+                if isinstance(fn, dict):
+                    fn_name = str(fn.get("name") or "")
+                    fn_args = str(fn.get("arguments") or "")
+                else:
+                    fn_name = str(getattr(fn, "name", "") or "")
+                    fn_args = str(getattr(fn, "arguments", "") or "")
 
             # Track if this is a new tool call that wasn't streamed
             is_new_tool_call = call_id not in self._tool_args_by_call_id
@@ -298,17 +355,73 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     output_index=output_index,
                     item=BaseLiteLLMOpenAIResponseObject(
                         **{
-                            "type": "function_call",
+                            "type": (
+                                "custom_tool_call"
+                                if tool_type == "custom"
+                                else "function_call"
+                            ),
                             "id": call_id,
                             "call_id": call_id,
                             "name": fn_name,
-                            "arguments": "",
+                            (
+                                "input"
+                                if tool_type == "custom"
+                                else "arguments"
+                            ): "",
                             "status": "in_progress",
                         }
                     ),
                 )
                 event.__dict__["sequence_number"] = self._sequence_number
                 self._pending_tool_events.append(event)
+
+            if tool_type == "custom":
+                final_input = custom_input or self._tool_args_by_call_id.get(call_id, "")
+                already_streamed = self._tool_args_by_call_id.get(call_id, "")
+                remaining_input = (
+                    final_input[len(already_streamed) :] if final_input else ""
+                )
+                if remaining_input:
+                    chunk_size = 10
+                    for i in range(0, len(remaining_input), chunk_size):
+                        delta_chunk = remaining_input[i : i + chunk_size]
+                        self._sequence_number += 1
+                        delta_event = CustomToolCallInputDeltaEvent(
+                            type=ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA,
+                            item_id=call_id,
+                            output_index=output_index,
+                            delta=delta_chunk,
+                        )
+                        delta_event.__dict__["sequence_number"] = self._sequence_number
+                        self._pending_tool_events.append(delta_event)
+                self._tool_args_by_call_id[call_id] = final_input
+                self._sequence_number += 1
+                done_event = CustomToolCallInputDoneEvent(
+                    type=ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DONE,
+                    item_id=call_id,
+                    output_index=output_index,
+                    input=final_input,
+                )
+                done_event.__dict__["sequence_number"] = self._sequence_number
+                self._pending_tool_events.append(done_event)
+                self._sequence_number += 1
+                item_done_event = OutputItemDoneEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                    output_index=output_index,
+                    sequence_number=self._sequence_number,
+                    item=BaseLiteLLMOpenAIResponseObject(
+                        **{
+                            "type": "custom_tool_call",
+                            "id": call_id,
+                            "call_id": call_id,
+                            "name": fn_name,
+                            "input": final_input,
+                            "status": "completed",
+                        }
+                    ),
+                )
+                self._pending_tool_events.append(item_done_event)
+                continue
 
             final_args = fn_args or self._tool_args_by_call_id.get(call_id, "")
 

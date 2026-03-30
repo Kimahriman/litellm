@@ -1008,9 +1008,27 @@ class Function(OpenAIObject):
         setattr(self, key, value)
 
 
+class Custom(OpenAIObject):
+    input: str
+    name: Optional[str] = None
+
+    def __contains__(self, key):
+        return hasattr(self, key)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+
 class ChatCompletionDeltaToolCall(OpenAIObject):
     id: Optional[str] = None
-    function: Function
+    function: Optional[Function] = None
+    custom: Optional[Custom] = None
     type: Optional[str] = None
     index: int
 
@@ -1034,16 +1052,23 @@ class ChatCompletionDeltaToolCall(OpenAIObject):
 class ChatCompletionMessageToolCall(OpenAIObject):
     def __init__(
         self,
-        function: Union[Dict, Function],
+        function: Optional[Union[Dict, Function]] = None,
+        custom: Optional[Union[Dict, Custom]] = None,
         id: Optional[str] = None,
         type: Optional[str] = None,
         **params,
     ):
         super(ChatCompletionMessageToolCall, self).__init__(**params)
-        if isinstance(function, Dict):
-            self.function = Function(**function)
-        else:
-            self.function = function
+        if function is not None:
+            if isinstance(function, Dict):
+                self.function = Function(**function)
+            else:
+                self.function = function
+        if custom is not None:
+            if isinstance(custom, Dict):
+                self.custom = Custom(**custom)
+            else:
+                self.custom = custom
 
         if id is not None:
             self.id = id
@@ -1052,6 +1077,8 @@ class ChatCompletionMessageToolCall(OpenAIObject):
 
         if type is not None:
             self.type = type
+        elif custom is not None:
+            self.type = "custom"
         else:
             self.type = "function"
 

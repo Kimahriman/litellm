@@ -1,7 +1,6 @@
 """
 Handler for transforming /chat/completions api requests to litellm.responses requests
 """
-
 import json
 import os
 from typing import (
@@ -20,7 +19,9 @@ from typing import (
     cast,
 )
 
-from openai.types.responses.tool_param import FunctionToolParam
+from openai.types.responses.tool_param import CustomToolParam, FunctionToolParam
+from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
+from openai.types.shared_params.custom_tool_input_format import CustomToolInputFormat
 from pydantic import BaseModel
 
 import litellm
@@ -32,6 +33,7 @@ from litellm.llms.base_llm.bridges.completion_transformation import (
 )
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
+    ChatCompletionCustomToolChunk,
     ChatCompletionReasoningItem,
     ChatCompletionToolParamFunctionChunk,
     Reasoning,
@@ -185,6 +187,22 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             choice = Choices(message=msg, finish_reason="tool_calls", index=index)
             return choice, index + 1
 
+        if item_type == "custom_tool_call":
+            tool_call_dict = {
+                "id": item.get("call_id") or item.get("id", ""),
+                "custom": {
+                    "name": item.get("name", ""),
+                    "input": item.get("input", ""),
+                },
+                "type": "custom",
+            }
+            msg = Message(
+                content=None,
+                tool_calls=[tool_call_dict],
+            )
+            choice = Choices(message=msg, finish_reason="tool_calls", index=index)
+            return choice, index + 1
+
         # Unknown or unsupported type
         return None, index
 
@@ -250,6 +268,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     input_items.append(_reasoning_item_to_response_input(r_item))
                 for tool_call in tool_calls:
                     function = tool_call.get("function")
+                    custom = tool_call.get("custom")
                     if function:
                         input_tool_call: Dict[str, Any] = {
                             "type": "function_call",
@@ -259,6 +278,14 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                             input_tool_call["name"] = function["name"]
                         if "arguments" in function:
                             input_tool_call["arguments"] = function["arguments"]
+                        input_items.append(input_tool_call)
+                    elif custom:
+                        input_tool_call = {
+                            "type": "custom_tool_call",
+                            "call_id": tool_call["id"],
+                            "name": custom.get("name"),
+                            "input": custom.get("input", ""),
+                        }
                         input_items.append(input_tool_call)
                     else:
                         raise ValueError(f"tool call not supported: {tool_call}")
@@ -518,6 +545,17 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 )
 
                 tool_call_dict = LiteLLMCompletionResponsesConfig.convert_response_function_tool_call_to_chat_completion_tool_call(
+                    tool_call_item=item,
+                    index=tool_call_index,
+                )
+                accumulated_tool_calls.append(tool_call_dict)
+                tool_call_index += 1
+            elif isinstance(item, ResponseCustomToolCall):
+                from litellm.responses.litellm_completion_transformation.transformation import (
+                    LiteLLMCompletionResponsesConfig,
+                )
+
+                tool_call_dict = LiteLLMCompletionResponsesConfig.convert_response_custom_tool_call_to_chat_completion_tool_call(
                     tool_call_item=item,
                     index=tool_call_index,
                 )
@@ -828,6 +866,27 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         strict=function_tool.get("strict"),
                         type="function",
                         description=function_tool.get("description"),
+                    )
+                )
+            elif tool.get("type") == "custom":
+                custom_tool = cast(ChatCompletionCustomToolChunk, tool.get("custom"))
+
+                custom_tool_format = custom_tool.get("format")
+                responses_tool_format: CustomToolInputFormat
+                if custom_tool_format is not None and custom_tool_format["type"] == "grammar":
+                    responses_tool_format = {
+                        "type": "grammar",
+                        "definition": custom_tool_format["grammar"]["definition"],
+                        "syntax": custom_tool_format["grammar"]["syntax"]
+                    }
+                else:
+                    responses_tool_format = {"type": "text"}
+                responses_tools.append(
+                    CustomToolParam(
+                        name=custom_tool.get("name") or "",
+                        type="custom",
+                        description=custom_tool.get("description") or "",
+                        format=responses_tool_format,
                     )
                 )
             else:

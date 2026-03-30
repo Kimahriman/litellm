@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union, cast
 
 from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
 from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.tool_param import FunctionToolParam
 from typing_extensions import TypedDict
@@ -135,6 +136,8 @@ class LiteLLMCompletionResponsesConfig:
             if tool_choice.get("function") and tool_choice.get("function", {}).get(
                 "name"
             ):
+                return tool_choice
+            if tool_choice.get("custom") and tool_choice.get("custom", {}).get("name"):
                 return tool_choice
 
             # Handle Cursor IDE dict formats without function name
@@ -634,6 +637,19 @@ class LiteLLMCompletionResponsesConfig:
         """Reconstruct a minimal tool_call definition from tools list."""
         for tool in tools:
             if isinstance(tool, dict):
+                tool_type = tool.get("type")
+                if tool_type == "custom":
+                    tool_custom = tool.get("custom") or {}
+                    tool_name = tool_custom.get("name") or tool.get("name") or ""
+                    if tool_name:
+                        return {
+                            "id": tool_call_id,
+                            "type": "custom",
+                            "custom": {
+                                "name": tool_name,
+                                "input": "",
+                            },
+                        }
                 tool_function = tool.get("function") or {}
                 tool_name = tool_function.get("name") or tool.get("name") or ""
                 if tool_name:
@@ -672,8 +688,17 @@ class LiteLLMCompletionResponsesConfig:
         tool_use_definition: Dict[str, Any], tool_call_id: str, index: int
     ) -> ChatCompletionToolCallChunk:
         """Create a ChatCompletionToolCallChunk from tool_use_definition."""
+        tool_use_type_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+            tool_use_definition, "type"
+        )
+        tool_use_type: str = (
+            str(tool_use_type_raw) if tool_use_type_raw is not None else "function"
+        )
         function_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
             tool_use_definition, "function"
+        )
+        custom_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+            tool_use_definition, "custom"
         )
         function_name_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
             function_raw, "name"
@@ -693,12 +718,22 @@ class LiteLLMCompletionResponsesConfig:
         tool_use_id: str = (
             str(tool_use_id_raw) if tool_use_id_raw is not None else str(tool_call_id)
         )
-        tool_use_type_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
-            tool_use_definition, "type"
-        )
-        tool_use_type: str = (
-            str(tool_use_type_raw) if tool_use_type_raw is not None else "function"
-        )
+        if tool_use_type == "custom":
+            custom_name_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+                custom_raw, "name"
+            )
+            custom_input_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+                custom_raw, "input"
+            )
+            return ChatCompletionToolCallChunk(
+                id=tool_use_id,
+                type=cast(Literal["custom"], tool_use_type),
+                custom={
+                    "name": str(custom_name_raw or ""),
+                    "input": str(custom_input_raw or ""),
+                },
+                index=index,
+            )
         return ChatCompletionToolCallChunk(
             id=tool_use_id,
             type=cast(Literal["function"], tool_use_type),
@@ -735,12 +770,16 @@ class LiteLLMCompletionResponsesConfig:
             function_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
                 tool_use_definition, "function"
             )
+            custom_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+                tool_use_definition, "custom"
+            )
 
             # Object does not expose the expected tool_call fields.
             if (
                 tool_use_id_raw is None
                 and tool_use_type_raw is None
                 and function_raw is None
+                and custom_raw is None
             ):
                 return None
 
@@ -748,6 +787,7 @@ class LiteLLMCompletionResponsesConfig:
                 "id": tool_use_id_raw,
                 "type": tool_use_type_raw,
                 "function": function_raw,
+                "custom": custom_raw,
             }
 
         function_raw = normalized_definition.get("function")
@@ -766,6 +806,19 @@ class LiteLLMCompletionResponsesConfig:
                 normalized_definition["function"] = {
                     "name": function_name_raw,
                     "arguments": function_arguments_raw,
+                }
+        custom_raw = normalized_definition.get("custom")
+        if custom_raw is not None and not isinstance(custom_raw, dict):
+            custom_name_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+                custom_raw, "name"
+            )
+            custom_input_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(
+                custom_raw, "input"
+            )
+            if custom_name_raw is not None or custom_input_raw is not None:
+                normalized_definition["custom"] = {
+                    "name": custom_name_raw,
+                    "input": custom_input_raw,
                 }
 
         normalized_definition["id"] = normalized_definition.get("id") or tool_call_id
@@ -1006,7 +1059,7 @@ class LiteLLMCompletionResponsesConfig:
         """
         Check if the input item is a function call
         """
-        return input_item.get("type") == "function_call"
+        return input_item.get("type") in ("function_call", "custom_tool_call")
 
     @staticmethod
     def _transform_responses_api_tool_call_output_to_chat_completion_message(
@@ -1136,18 +1189,31 @@ class LiteLLMCompletionResponsesConfig:
                 }
 
             """
-            function: dict = _tool_use_definition.get("function") or {}
-            tool_call_chunk = ChatCompletionToolCallChunk(
-                id=_tool_use_definition.get("id") or "",
-                type=cast(
-                    Literal["function"], _tool_use_definition.get("type") or "function"
-                ),
-                function=ChatCompletionToolCallFunctionChunk(
-                    name=function.get("name") or "",
-                    arguments=str(function.get("arguments") or ""),
-                ),
-                index=0,
-            )
+            tool_type = _tool_use_definition.get("type") or "function"
+            if tool_type == "custom":
+                custom: dict = _tool_use_definition.get("custom") or {}
+                tool_call_chunk = ChatCompletionToolCallChunk(
+                    id=_tool_use_definition.get("id") or "",
+                    type=cast(Literal["custom"], tool_type),
+                    custom={
+                        "name": custom.get("name") or "",
+                        "input": str(custom.get("input") or ""),
+                    },
+                    index=0,
+                )
+            else:
+                function: dict = _tool_use_definition.get("function") or {}
+                tool_call_chunk = ChatCompletionToolCallChunk(
+                    id=_tool_use_definition.get("id") or "",
+                    type=cast(
+                        Literal["function"], _tool_use_definition.get("type") or "function"
+                    ),
+                    function=ChatCompletionToolCallFunctionChunk(
+                        name=function.get("name") or "",
+                        arguments=str(function.get("arguments") or ""),
+                    ),
+                    index=0,
+                )
             chat_completion_response_message = ChatCompletionResponseMessage(
                 tool_calls=[tool_call_chunk],
                 role="assistant",
@@ -1182,16 +1248,27 @@ class LiteLLMCompletionResponsesConfig:
         }
         ```
         """
-        # Create a tool call for the function call
-        tool_call = ChatCompletionToolCallChunk(
-            id=function_call.get("call_id") or function_call.get("id") or "",
-            type="function",
-            function=ChatCompletionToolCallFunctionChunk(
-                name=function_call.get("name") or "",
-                arguments=str(function_call.get("arguments") or ""),
-            ),
-            index=0,
-        )
+        tool_type = function_call.get("type") or "function_call"
+        if tool_type == "custom_tool_call":
+            tool_call = ChatCompletionToolCallChunk(
+                id=function_call.get("call_id") or function_call.get("id") or "",
+                type="custom",
+                custom={
+                    "name": function_call.get("name") or "",
+                    "input": str(function_call.get("input") or ""),
+                },
+                index=0,
+            )
+        else:
+            tool_call = ChatCompletionToolCallChunk(
+                id=function_call.get("call_id") or function_call.get("id") or "",
+                type="function",
+                function=ChatCompletionToolCallFunctionChunk(
+                    name=function_call.get("name") or "",
+                    arguments=str(function_call.get("arguments") or ""),
+                ),
+                index=0,
+            )
 
         # Create an assistant message with the tool call
         chat_completion_response_message = ChatCompletionResponseMessage(
@@ -1390,6 +1467,31 @@ class LiteLLMCompletionResponsesConfig:
                 chat_completion_tools.append(
                     cast(ChatCompletionToolParam, chat_completion_tool)
                 )
+            elif tool.get("type") == "custom":
+                format = tool.get("format", {})
+                if format.get("type") == "grammar":
+                    chat_format = {
+                        "type": "grammar",
+                        "grammar": {
+                            "definition": format.get("definition") or "",
+                            "syntax": format.get("syntax") or ""
+                        }
+                    }
+                else:
+                    chat_format = {
+                        "type": "text"
+                    }
+                chat_completion_tool = {
+                    "type": "custom",
+                    "custom": {
+                        "name": tool.get("name") or "",
+                        "description": tool.get("description"),
+                        "format": chat_format,
+                    },
+                }
+                chat_completion_tools.append(
+                    cast(ChatCompletionToolParam, chat_completion_tool)
+                )
             else:
                 chat_completion_tools.append(
                     cast(Union[ChatCompletionToolParam, OpenAIMcpServerTool], tool)
@@ -1435,6 +1537,26 @@ class LiteLLMCompletionResponsesConfig:
                 if tool.get("input_examples") is not None:
                     responses_tool["input_examples"] = tool.get("input_examples")
                 result.append(responses_tool)
+            elif tool.get("type") == "custom":
+                custom_tool = cast(Dict[str, Any], tool.get("custom") or {})
+                responses_tool = {
+                    "type": "custom",
+                    "name": custom_tool.get("name") or "",
+                }
+                if custom_tool.get("description") is not None:
+                    responses_tool["description"] = custom_tool.get("description")
+                if custom_tool.get("format") is not None:
+                    if custom_tool["format"].get("type") == "grammar":
+                        responses_tool["format"] = {
+                            "type": "grammar",
+                            "definition": custom_tool["format"].get("grammar", {}).get("definition", ""),
+                            "syntax": custom_tool["format"].get("grammar", {}).get("syntax", "")
+                        }
+                    else:
+                        responses_tool["format"] = {
+                            "type": "text"
+                        }
+                result.append(responses_tool)
             else:
                 # mcp or other: pass through unchanged
                 result.append(dict(tool))
@@ -1443,7 +1565,7 @@ class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def transform_chat_completion_tools_to_responses_tools(
         chat_completion_response: ModelResponse,
-    ) -> List[ResponseFunctionToolCall]:
+    ) -> List[Union[ResponseFunctionToolCall, ResponseCustomToolCall]]:
         """
         Transform a Chat Completion tools into a Responses API tools
         """
@@ -1458,7 +1580,7 @@ class LiteLLMCompletionResponsesConfig:
                             value=tool_call,
                         )
 
-        responses_tools: List[ResponseFunctionToolCall] = []
+        responses_tools: List[Union[ResponseFunctionToolCall, ResponseCustomToolCall]] = []
         for tool in all_chat_completion_tools:
             if tool.type == "function":
                 function_definition = tool.function
@@ -1500,6 +1622,17 @@ class LiteLLMCompletionResponsesConfig:
                     setattr(output_tool_call, "provider_specific_fields", provider_specific_fields)  # type: ignore
 
                 responses_tools.append(output_tool_call)
+            elif tool.type == "custom":
+                custom_definition = getattr(tool, "custom", None)
+                responses_tools.append(
+                    ResponseCustomToolCall(
+                        name=getattr(custom_definition, "name", "") if custom_definition is not None else "",
+                        input=getattr(custom_definition, "input", "") if custom_definition is not None else "",
+                        call_id=tool.id or "",
+                        id=tool.id or "",
+                        type="custom_tool_call",
+                    )
+                )
         return responses_tools
 
     @staticmethod
@@ -1580,13 +1713,33 @@ class LiteLLMCompletionResponsesConfig:
             "id": tool_call_item.call_id,
             "function": function_dict,
             "type": "function",
-            "index": 0,
+            "index": index,
         }
 
         if provider_specific_fields:
             tool_call_dict["provider_specific_fields"] = provider_specific_fields
 
         return tool_call_dict
+
+    @staticmethod
+    def convert_response_custom_tool_call_to_chat_completion_tool_call(
+        tool_call_item: Any,
+        index: int = 0,
+    ) -> Dict[str, Any]:
+        get_value = (
+            tool_call_item.get
+            if hasattr(tool_call_item, "get") and callable(tool_call_item.get)
+            else lambda key, default=None: getattr(tool_call_item, key, default)
+        )
+        return {
+            "id": get_value("call_id") or get_value("id"),
+            "custom": {
+                "name": get_value("name", ""),
+                "input": get_value("input", ""),
+            },
+            "type": "custom",
+            "index": index,
+        }
 
     @staticmethod
     def convert_apply_patch_tool_call_to_chat_completion_tool_call(

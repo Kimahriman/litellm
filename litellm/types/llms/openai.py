@@ -52,6 +52,7 @@ from openai.types.responses.response import (
     Tool,
     ToolChoice,
 )
+from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
 
 # Handle OpenAI SDK version compatibility for Text type
 try:
@@ -499,23 +500,57 @@ class ChatCompletionToolCallFunctionChunk(TypedDict, total=False):
     provider_specific_fields: Optional[Dict[str, Any]]
 
 
-class ChatCompletionAssistantToolCall(TypedDict):
-    id: Optional[str]
-    type: Literal["function"]
-    function: ChatCompletionToolCallFunctionChunk
+class ChatCompletionCustomToolFormatText(TypedDict):
+    type: Literal["text"]
 
 
-class ChatCompletionToolCallChunk(TypedDict):  # result of /chat/completions call
+class ChatCompletionCustomToolFormatGrammarObject(TypedDict):
+    definition: str
+    syntax: Literal["lark", "regex"]
+
+
+class ChatCompletionCustomToolFormatGrammar(TypedDict):
+    type: Literal["grammar"]
+    grammar: ChatCompletionCustomToolFormatGrammarObject
+
+
+ChatCompletionCustomToolFormat = Union[
+    ChatCompletionCustomToolFormatText,
+    ChatCompletionCustomToolFormatGrammar,
+]
+
+
+class ChatCompletionCustomToolChunk(TypedDict, total=False):
+    name: str
+    description: Optional[str]
+    format: Optional[ChatCompletionCustomToolFormat]
+
+
+class ChatCompletionCustomToolCallChunk(TypedDict, total=False):
+    name: Optional[str]
+    input: str
+
+
+class ChatCompletionAssistantToolCall(TypedDict, total=False):
     id: Optional[str]
-    type: Literal["function"]
-    function: ChatCompletionToolCallFunctionChunk
+    type: Literal["function", "custom"]
+    function: Optional[ChatCompletionToolCallFunctionChunk]
+    custom: Optional[ChatCompletionCustomToolCallChunk]
+
+
+class ChatCompletionToolCallChunk(TypedDict, total=False):  # result of /chat/completions call
+    id: Optional[str]
+    type: Literal["function", "custom"]
+    function: Optional[ChatCompletionToolCallFunctionChunk]
+    custom: Optional[ChatCompletionCustomToolCallChunk]
     index: int
 
 
 class ChatCompletionDeltaToolCallChunk(TypedDict, total=False):
     id: str
-    type: Literal["function"]
-    function: ChatCompletionToolCallFunctionChunk
+    type: Literal["function", "custom"]
+    function: Optional[ChatCompletionToolCallFunctionChunk]
+    custom: Optional[ChatCompletionCustomToolCallChunk]
     index: int
 
 
@@ -881,10 +916,21 @@ class ChatCompletionToolChoiceObjectParam(TypedDict):
     function: ChatCompletionToolChoiceFunctionParam
 
 
+class ChatCompletionToolChoiceCustomParam(TypedDict):
+    name: str
+
+
+class ChatCompletionNamedCustomToolChoiceParam(TypedDict):
+    type: Literal["custom"]
+    custom: ChatCompletionToolChoiceCustomParam
+
+
 ChatCompletionToolChoiceStringValues = Literal["none", "auto", "required"]
 
 ChatCompletionToolChoiceValues = Union[
-    ChatCompletionToolChoiceStringValues, ChatCompletionToolChoiceObjectParam
+    ChatCompletionToolChoiceStringValues,
+    ChatCompletionToolChoiceObjectParam,
+    ChatCompletionNamedCustomToolChoiceParam,
 ]
 
 
@@ -895,13 +941,34 @@ class ChatCompletionToolParamFunctionChunk(TypedDict, total=False):
     strict: bool
 
 
-class OpenAIChatCompletionToolParam(TypedDict):
-    type: Union[Literal["function"], str]
+class OpenAIChatCompletionFunctionToolParam(TypedDict):
+    type: Literal["function"]
     function: ChatCompletionToolParamFunctionChunk
 
 
-class ChatCompletionToolParam(OpenAIChatCompletionToolParam, total=False):
+class OpenAIChatCompletionCustomToolParam(TypedDict):
+    type: Literal["custom"]
+    custom: ChatCompletionCustomToolChunk
+
+
+class ChatCompletionFunctionToolParam(
+    OpenAIChatCompletionFunctionToolParam, total=False
+):
     cache_control: ChatCompletionCachedContent
+
+
+class ChatCompletionCustomToolParam(OpenAIChatCompletionCustomToolParam, total=False):
+    cache_control: ChatCompletionCachedContent
+
+
+OpenAIChatCompletionToolParam = Union[
+    OpenAIChatCompletionFunctionToolParam, OpenAIChatCompletionCustomToolParam
+]
+
+
+ChatCompletionToolParam = Union[
+    ChatCompletionFunctionToolParam, ChatCompletionCustomToolParam
+]
 
 
 class Function(TypedDict, total=False):
@@ -1117,7 +1184,24 @@ class ShellToolParam(TypedDict, total=False):
     """Environment config: ``type`` (e.g. ``\"container_auto\"``, ``\"container_reference\"``, ``\"local\"``), optional ``container_id``, ``network_policy``, ``domain_secrets``, ``skills``."""
 
 
-ALL_RESPONSES_API_TOOL_PARAMS = Union[ToolParam, ComputerToolParam, ShellToolParam]
+class ResponsesAPICustomToolParam(TypedDict, total=False):
+    type: Required[Literal["custom"]]
+    name: Required[str]
+    description: Optional[str]
+    format: Optional[ChatCompletionCustomToolFormat]
+
+
+class ResponsesAPICustomToolChoice(TypedDict):
+    type: Literal["custom"]
+    custom: ChatCompletionToolChoiceCustomParam
+
+
+ALL_RESPONSES_API_TOOL_PARAMS = Union[
+    ToolParam,
+    ComputerToolParam,
+    ShellToolParam,
+    ResponsesAPICustomToolParam,
+]
 
 
 class PromptObject(TypedDict, total=False):
@@ -1161,7 +1245,7 @@ class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     stream: Optional[bool]
     temperature: Optional[float]
     text: Optional["ResponseText"]
-    tool_choice: Optional[ToolChoice]
+    tool_choice: Optional[Union[ToolChoice, ResponsesAPICustomToolChoice]]
     tools: Optional[List[ALL_RESPONSES_API_TOOL_PARAMS]]
     top_p: Optional[float]
     truncation: Optional[Literal["auto", "disabled"]]
@@ -1260,13 +1344,14 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
                 OutputCodeInterpreterCall,
                 OutputFunctionToolCall,
                 OutputImageGenerationCall,
+                ResponseCustomToolCall,
                 ResponseFunctionToolCall,
             ]
         ],
     ]
     parallel_tool_calls: Optional[bool] = None
     temperature: Optional[float] = None
-    tool_choice: Optional[ToolChoice] = None
+    tool_choice: Optional[Union[ToolChoice, ResponsesAPICustomToolChoice]] = None
     tools: Optional[
         Union[List[Tool], List[ResponseFunctionToolCall], List[Dict[str, Any]]]
     ] = None
@@ -1411,6 +1496,8 @@ class ResponsesAPIStreamEvents(str, Enum):
     # Function call events
     FUNCTION_CALL_ARGUMENTS_DELTA = "response.function_call_arguments.delta"
     FUNCTION_CALL_ARGUMENTS_DONE = "response.function_call_arguments.done"
+    CUSTOM_TOOL_CALL_INPUT_DELTA = "response.custom_tool_call_input.delta"
+    CUSTOM_TOOL_CALL_INPUT_DONE = "response.custom_tool_call_input.done"
 
     # File search events
     FILE_SEARCH_CALL_IN_PROGRESS = "response.file_search_call.in_progress"
@@ -1623,6 +1710,20 @@ class FunctionCallArgumentsDoneEvent(BaseLiteLLMOpenAIResponseObject):
     arguments: str
 
 
+class CustomToolCallInputDeltaEvent(BaseLiteLLMOpenAIResponseObject):
+    type: Literal[ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA]
+    item_id: str
+    output_index: int
+    delta: str
+
+
+class CustomToolCallInputDoneEvent(BaseLiteLLMOpenAIResponseObject):
+    type: Literal[ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DONE]
+    item_id: str
+    output_index: int
+    input: str
+
+
 class FileSearchCallInProgressEvent(BaseLiteLLMOpenAIResponseObject):
     type: Literal[ResponsesAPIStreamEvents.FILE_SEARCH_CALL_IN_PROGRESS]
     output_index: int
@@ -1769,6 +1870,8 @@ ResponsesAPIStreamingResponse = Annotated[
         RefusalDoneEvent,
         FunctionCallArgumentsDeltaEvent,
         FunctionCallArgumentsDoneEvent,
+        CustomToolCallInputDeltaEvent,
+        CustomToolCallInputDoneEvent,
         FileSearchCallInProgressEvent,
         FileSearchCallSearchingEvent,
         FileSearchCallCompletedEvent,

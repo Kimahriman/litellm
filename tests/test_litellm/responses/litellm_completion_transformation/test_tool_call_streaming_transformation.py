@@ -70,6 +70,58 @@ def test_tool_call_delta_is_emitted_as_responses_events():
     assert len(evt2.delta) <= 10  # Chunks are max 10 characters
 
 
+def test_custom_tool_call_delta_is_emitted_as_responses_events():
+    iterator = LiteLLMCompletionStreamingIterator(
+        model="test-model",
+        litellm_custom_stream_wrapper=AsyncMock(),
+        request_input="Test input",
+        responses_api_request={},
+    )
+
+    chunk = ModelResponseStream(
+        id="chunk-1",
+        created=123,
+        model="test-model",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                finish_reason=None,
+                index=0,
+                delta=Delta(
+                    role="assistant",
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_custom_1",
+                            "type": "custom",
+                            "custom": {
+                                "name": "code_exec",
+                                "input": 'print("hello world")',
+                            },
+                        }
+                    ],
+                ),
+            )
+        ],
+    )
+
+    evt1 = iterator._transform_chat_completion_chunk_to_response_api_chunk(chunk)
+    assert evt1 is not None
+    assert evt1.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    assert evt1.output_index == 1
+    assert evt1.item.type == "custom_tool_call"
+    assert evt1.item.name == "code_exec"
+
+    evt2 = iterator._transform_chat_completion_chunk_to_response_api_chunk(chunk)
+    assert evt2 is not None
+    assert evt2.type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA
+    assert evt2.item_id == "call_custom_1"
+    assert evt2.output_index == 1
+    assert len(evt2.delta) <= 10
+
+    assert iterator._tool_args_by_call_id["call_custom_1"].startswith('print("hello world")')
+
+
 def test_tool_calls_present_only_in_final_response_are_emitted_before_completed():
     iterator = LiteLLMCompletionStreamingIterator(
         model="test-model",
@@ -136,6 +188,67 @@ def test_tool_calls_present_only_in_final_response_are_emitted_before_completed(
     evt_final = iterator.common_done_event_logic(sync_mode=True)
     assert evt_final.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
     assert evt_final.output_index == 1
+
+
+def test_custom_tool_calls_present_only_in_final_response_are_emitted_before_completed():
+    iterator = LiteLLMCompletionStreamingIterator(
+        model="test-model",
+        litellm_custom_stream_wrapper=AsyncMock(),
+        request_input="Test input",
+        responses_api_request={},
+    )
+
+    response = ModelResponse(
+        id="resp-custom-1",
+        created=123,
+        model="test-model",
+        object="chat.completion",
+        choices=[
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_custom_2",
+                            "type": "custom",
+                            "custom": {
+                                "name": "code_exec",
+                                "input": 'print("bye")',
+                            },
+                            "index": 0,
+                        }
+                    ],
+                },
+            }
+        ],
+    )
+    iterator.litellm_model_response = response
+
+    evt1 = iterator.common_done_event_logic(sync_mode=True)
+    assert evt1.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    assert evt1.item.type == "custom_tool_call"
+
+    evt2 = iterator.common_done_event_logic(sync_mode=True)
+    assert evt2.type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA
+    collected = evt2.delta
+
+    while True:
+        evt = iterator.common_done_event_logic(sync_mode=True)
+        if evt.type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA:
+            collected += evt.delta
+            continue
+        assert evt.type == ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DONE
+        assert evt.input == 'print("bye")'
+        break
+
+    evt3 = iterator.common_done_event_logic(sync_mode=True)
+    assert evt3.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+    assert evt3.item.type == "custom_tool_call"
+    assert evt3.item.input == 'print("bye")'
+    assert collected == 'print("bye")'
 
 
 def test_tool_call_arguments_are_chunked_to_match_openai_behavior():

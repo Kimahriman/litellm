@@ -15,6 +15,83 @@ sys.path.insert(
 import litellm
 
 
+def test_convert_custom_tool_to_responses_format():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+
+    tools = [
+        {
+            "type": "custom",
+            "custom": {
+                "name": "code_exec",
+                "description": "Executes arbitrary Python code.",
+                "format": {
+                    "type": "grammar",
+                    "grammar": {
+                        "syntax": "regex",
+                        "definition": "print\\(.+\\)",
+                    },
+                },
+            },
+        }
+    ]
+
+    result = handler._convert_tools_to_responses_format(tools)
+
+    assert result == [
+        {
+            "type": "custom",
+            "name": "code_exec",
+            "description": "Executes arbitrary Python code.",
+            "format": {
+                "type": "grammar",
+                "grammar": {
+                    "syntax": "regex",
+                    "definition": "print\\(.+\\)",
+                },
+            },
+        }
+    ]
+
+
+def test_convert_chat_completion_messages_to_responses_api_custom_tool_call():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+
+    messages = [
+        {"role": "user", "content": "Run a code tool"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_custom_123",
+                    "type": "custom",
+                    "custom": {
+                        "name": "code_exec",
+                        "input": 'print("hello world")',
+                    },
+                }
+            ],
+        },
+    ]
+
+    response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert response[1] == {
+        "type": "custom_tool_call",
+        "call_id": "call_custom_123",
+        "name": "code_exec",
+        "input": 'print("hello world")',
+    }
+
+
 def test_convert_chat_completion_messages_to_responses_api_image_input():
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,

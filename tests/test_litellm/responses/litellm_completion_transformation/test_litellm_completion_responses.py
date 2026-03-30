@@ -611,6 +611,33 @@ class TestFunctionCallTransformation:
         assert function.get("name") == "get_weather"
         assert function.get("arguments") == '{"location": "São Paulo, Brazil"}'
 
+    def test_custom_tool_call_transformation(self):
+        custom_tool_call_item = {
+            "type": "custom_tool_call",
+            "name": "code_exec",
+            "input": 'print("hello world")',
+            "call_id": "call_custom_123",
+            "id": "call_custom_123",
+            "status": "completed",
+        }
+
+        result = LiteLLMCompletionResponsesConfig._transform_responses_api_function_call_to_chat_completion_message(
+            function_call=custom_tool_call_item
+        )
+
+        assert len(result) == 1
+        message = result[0]
+        assert message.get("role") == "assistant"
+        assert message.get("content") is None
+
+        tool_calls = message.get("tool_calls", [])
+        assert len(tool_calls) == 1
+        tool_call = tool_calls[0]
+        assert tool_call.get("id") == "call_custom_123"
+        assert tool_call.get("type") == "custom"
+        assert tool_call.get("custom", {}).get("name") == "code_exec"
+        assert tool_call.get("custom", {}).get("input") == 'print("hello world")'
+
     def test_complete_input_transformation_with_function_calls(self):
         """Test the complete transformation with the exact input from the issue"""
         test_input = [
@@ -868,6 +895,12 @@ class TestToolChoiceTransformation:
         result = LiteLLMCompletionResponsesConfig._transform_tool_choice(tool_choice)
         assert result == tool_choice
 
+    def test_transform_tool_choice_preserves_custom_with_name(self):
+        """Test that valid OpenAI custom tool choice passes through unchanged"""
+        tool_choice = {"type": "custom", "custom": {"name": "code_exec"}}
+        result = LiteLLMCompletionResponsesConfig._transform_tool_choice(tool_choice)
+        assert result == tool_choice
+
 
 class TestContentTypeTransformation:
     """Test content type transformation from Responses API to Chat Completion format"""
@@ -1027,6 +1060,93 @@ class TestToolTransformation:
         assert result_tool["allowed_callers"] == ["user"]
         assert result_tool["input_examples"] == [{"location": "San Francisco"}]
         assert web_search_options is None
+
+    def test_transform_custom_tools(self):
+        custom_tool = {
+            "type": "custom",
+            "name": "code_exec",
+            "description": "Execute Python code",
+            "format": {
+                "type": "grammar",
+                "grammar": {"syntax": "regex", "definition": "print\\(.+\\)"},
+            },
+        }
+
+        result_tools, web_search_options = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
+            tools=[custom_tool]
+        )
+
+        assert web_search_options is None
+        assert result_tools == [
+            {
+                "type": "custom",
+                "custom": {
+                    "name": "code_exec",
+                    "description": "Execute Python code",
+                    "format": {
+                        "type": "grammar",
+                        "grammar": {
+                            "syntax": "regex",
+                            "definition": "print\\(.+\\)",
+                        },
+                    },
+                },
+            }
+        ]
+
+    def test_transform_chat_completion_custom_tools_to_responses_tools(self):
+        chat_completion_response = ModelResponse(
+            id="resp_custom_tool",
+            created=123,
+            model="gpt-5",
+            object="chat.completion",
+            choices=[
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_custom_123",
+                                "type": "custom",
+                                "custom": {
+                                    "name": "code_exec",
+                                    "input": 'print("hello world")',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+        )
+
+        responses_tools = LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+            chat_completion_response=chat_completion_response
+        )
+
+        assert len(responses_tools) == 1
+        tool = responses_tools[0]
+        assert tool.type == "custom_tool_call"
+        assert tool.call_id == "call_custom_123"
+        assert tool.name == "code_exec"
+        assert tool.input == 'print("hello world")'
+
+    def test_custom_tool_call_exposes_function_compat_view(self):
+        tool_call = ChatCompletionMessageToolCall(
+            id="call_custom_compat",
+            type="custom",
+            custom={
+                "name": "code_exec",
+                "input": 'print("compat")',
+            },
+        )
+
+        assert tool_call.custom.name == "code_exec"
+        assert tool_call.custom.input == 'print("compat")'
+        assert tool_call.function.name == "code_exec"
+        assert tool_call.function.arguments == 'print("compat")'
 
     def test_transform_function_tools_with_cache_control_only(self):
         """Test that cache_control field is preserved when present"""
